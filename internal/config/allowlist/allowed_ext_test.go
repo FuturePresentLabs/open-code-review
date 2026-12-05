@@ -120,6 +120,8 @@ func TestIsAllowedExt(t *testing.T) {
 		{".VY", true},
 		{".rego", true},
 		{".REGO", true},
+		{".soil", true},
+		{".SOIL", true},
 		{".txt", false},
 		{".md", false},
 		{".png", false},
