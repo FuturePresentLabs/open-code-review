@@ -380,6 +380,17 @@ func TestExtFromPath(t *testing.T) {
 	}
 }
 
+func TestSelectFiles_SoilIsReviewable(t *testing.T) {
+	a := New(Args{})
+	diffs := []model.Diff{
+		{NewPath: "harness/src/director_sprint.soil", Diff: "+ (defun fixture/added () 42)", Insertions: 1},
+	}
+	reasons := selectionReasons(a.selectFiles(diffs))
+	if reasons["harness/src/director_sprint.soil"] != ExcludeNone {
+		t.Fatalf("soil reason = %q, want selected", reasons["harness/src/director_sprint.soil"])
+	}
+}
+
 func TestFormatToolDefs(t *testing.T) {
 	t.Run("empty defs returns empty string", func(t *testing.T) {
 		got := formatToolDefs(nil)
