@@ -160,11 +160,13 @@ func TestDispatchSubtasks_TokenBudgetStopsDispatch(t *testing.T) {
 	if manifest.RunFailure != nil {
 		t.Fatalf("run_failure = %+v, want nil for a controlled budget stop", manifest.RunFailure)
 	}
-	if got, want := len(manifest.Coverage.Completed), int(calls); got != want {
-		t.Fatalf("completed coverage = %d, want %d", got, want)
+	// The group that crosses the cap in a model response is failed(budget),
+	// so completed can be calls-1; every selected item must still be classified.
+	if got, want := len(manifest.Coverage.Completed)+len(manifest.Coverage.Failed), len(a.diffs); got != want {
+		t.Fatalf("coverage total = %d, want %d", got, want)
 	}
-	if got, want := len(manifest.Coverage.Failed), len(a.diffs)-int(calls); got != want {
-		t.Fatalf("failed coverage = %d, want %d", got, want)
+	if len(manifest.Coverage.Completed) >= len(a.diffs) {
+		t.Fatalf("budget stop covered every item (%d); budget was not enforced mid-group", len(manifest.Coverage.Completed))
 	}
 	for _, item := range manifest.Coverage.Failed {
 		if item.Classification != session.FailureBudget {

@@ -35,6 +35,11 @@ type Deps struct {
 	CommentCollector  *tool.CommentCollector
 	CommentWorkerPool *CommentWorkerPool
 	Session           *session.SessionHistory
+	// MaxTokensBudget caps aggregate input+output tokens across the run. 0 is
+	// unlimited. The review Agent passes its --max-tokens-budget here so the
+	// cap is checked at each model response, including while a multi-file group
+	// is still running. Scan leaves it 0 and keeps scan's own pre-dispatch gate.
+	MaxTokensBudget int64
 	// DiffLookup is consulted by the code_comment tool path to resolve
 	// line numbers against the file's diff (or against full file content
 	// in scan mode — scan adapters return a synthetic Diff whose
@@ -96,6 +101,7 @@ type Runner struct {
 	totalOutputTokens     int64
 	totalCacheReadTokens  int64
 	totalCacheWriteTokens int64
+	budgetExceeded        atomic.Bool
 	warningsMu            sync.Mutex
 	warnings              []AgentWarning
 	toolCallsMu           sync.Mutex
@@ -165,6 +171,11 @@ func (r *Runner) TotalCacheWriteTokens() int64 { return atomic.LoadInt64(&r.tota
 func (r *Runner) TotalTokensUsed() int64 {
 	return r.TotalInputTokens() + r.TotalOutputTokens()
 }
+
+// BudgetExceeded reports whether the aggregate token budget stopped a
+// conversation. It is set at the model-response boundary, so caller dispatch
+// can distinguish a controlled coverage truncation from a genuine failure.
+func (r *Runner) BudgetExceeded() bool { return r.budgetExceeded.Load() }
 
 // Warnings returns a copy of the accumulated warnings.
 func (r *Runner) Warnings() []AgentWarning {
@@ -284,6 +295,10 @@ const (
 	// StopCompression — context compression exceeded its threshold, so the loop
 	// could not continue. Token/context driven but not a declared budget.
 	StopCompression
+	// StopTokenBudget — the configured aggregate token budget was reached at a
+	// model-response boundary. This is a declared budget stop and is distinct
+	// from the per-task tool-round limit.
+	StopTokenBudget
 )
 
 // String names the stop for diagnostics — telemetry attributes, log lines and
@@ -299,6 +314,8 @@ func (s MainLoopStop) String() string {
 		return "empty_rounds"
 	case StopCompression:
 		return "compression"
+	case StopTokenBudget:
+		return "token_budget"
 	default:
 		return fmt.Sprintf("MainLoopStop(%d)", int(s))
 	}
@@ -328,6 +345,8 @@ func (s MainLoopStop) Reason() string {
 		return "stopped after repeated rounds without a usable tool result"
 	case StopCompression:
 		return "stopped because context compression exceeded its threshold"
+	case StopTokenBudget:
+		return "aggregate token budget reached"
 	default:
 		return fmt.Sprintf("main task stopped for an unrecognized reason (stop=%d)", int(s))
 	}
@@ -418,6 +437,19 @@ func (r *Runner) RunMainTask(ctx context.Context, messages []llm.Message, taskKe
 		telemetry.RecordLLMResult(llmSpan, duration, totalTokens, nil)
 		llmSpan.End()
 		telemetry.RecordLLMRequest(ctx, r.deps.Model, duration, totalTokens, "ok")
+
+		// Enforce the aggregate cap at every model-response boundary. The
+		// dispatcher's per-group look-ahead is only an estimate and cannot see
+		// how many rounds a single group will take; without this check a group
+		// with many files can run far past the budget before the next group is
+		// considered. Stop before executing this response's tool calls.
+		if r.deps.MaxTokensBudget > 0 && r.TotalTokensUsed() >= r.deps.MaxTokensBudget {
+			if !r.budgetExceeded.Swap(true) {
+				r.RecordWarning("token_budget_reached", taskKey,
+					fmt.Sprintf("stopped dispatch: used %d tokens >= budget %d", r.TotalTokensUsed(), r.deps.MaxTokensBudget))
+			}
+			return false, StopTokenBudget, nil
+		}
 
 		content := resp.VisibleContent()
 		calls := resp.ToolCalls()
