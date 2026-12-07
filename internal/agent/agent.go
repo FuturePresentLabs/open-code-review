@@ -243,6 +243,7 @@ func New(args Args) *Agent {
 		CommentCollector:  args.CommentCollector,
 		CommentWorkerPool: args.CommentWorkerPool,
 		Session:           args.Session,
+		MaxTokensBudget:   args.MaxTokensBudget,
 		DiffLookup:        a.findDiff,
 		AllDiffs:          a.allDiffs,
 		// Non-nil only here: the same Runner serves scan, whose requests must
@@ -537,7 +538,9 @@ func (a *Agent) ToolFailures() []llmloop.ToolFailureDetail { return a.runner.Too
 // and exit code: partial/0 whenever anything was covered, failed/non-zero only
 // when the cap left nothing covered. Per-file token/tool-round exhaustion
 // does NOT set this flag — it is an item-level failed(budget) outcome instead.
-func (a *Agent) BudgetExceeded() bool { return a.budgetExceeded.Load() }
+func (a *Agent) BudgetExceeded() bool {
+	return a.budgetExceeded.Load() || a.runner.BudgetExceeded()
+}
 
 // recordWarning adds a non-fatal warning to the agent's warning list.
 func (a *Agent) recordWarning(warningType, file, message string) {
@@ -1215,7 +1218,7 @@ func classifyItemError(err error) (session.FailureClass, string) {
 // json runs the progress lines that would say why an item stopped are discarded,
 // so that string is the only stop diagnostic that leaves a CI runner.
 func classifyMainLoopStop(stop llmloop.MainLoopStop) (session.FailureClass, string) {
-	if stop == llmloop.StopMaxRounds {
+	if stop == llmloop.StopMaxRounds || stop == llmloop.StopTokenBudget {
 		return session.FailureBudget, stop.Reason()
 	}
 	return session.FailureUnknown, stop.Reason()
@@ -1494,7 +1497,11 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 		if a.args.CommentWorkerPool != nil {
 			a.args.CommentWorkerPool.AwaitKey(groupKey)
 		}
-		a.executeGroupReviewFilter(ctx, g, baseline)
+		// The review filter is another LLM request. Once the aggregate budget
+		// has stopped the main loop, do not spend past it on post-filtering.
+		if !a.runner.BudgetExceeded() {
+			a.executeGroupReviewFilter(ctx, g, baseline)
+		}
 
 		// Compute newly confirmed comments from this round.
 		var newlyConfirmed []model.LlmComment
@@ -1506,6 +1513,15 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 			baseline[d.NewPath] = len(all)
 		}
 		confirmed = append(confirmed, newlyConfirmed...)
+
+		if a.runner.BudgetExceeded() {
+			a.budgetExceeded.Store(true)
+			if b := a.session.Manifest(); b != nil {
+				if setErr := b.SetPendingFailureCause(session.FailureBudget, "aggregate token budget reached during review"); setErr != nil {
+					a.recordWarning("manifest_error", "", setErr.Error())
+				}
+			}
+		}
 
 		if !mainCompleted {
 			class, reason := classifyMainLoopStop(mainStop)

@@ -106,6 +106,63 @@ func newTestDeps(client llm.LLMClient) Deps {
 	}
 }
 
+// A multi-file group runs one RunMainTask with many model/tool rounds. The
+// aggregate budget must be checked after every response, not only before the
+// next group is dispatched, or a single large group can exceed the cap.
+func TestRunMainTask_StopsAtTokenBudgetMidConversation(t *testing.T) {
+	client := &fakeClient{responses: []*llm.ChatResponse{
+		fileReadToolCallResponse("call_1", `{"path":"main.go"}`),
+		fileReadToolCallResponse("call_2", `{"path":"main.go"}`),
+		fileReadToolCallResponse("call_3", `{"path":"main.go"}`),
+	}}
+	deps := newTestDeps(client)
+	deps.MaxTokensBudget = 50 // each response reports 30 total (20 in + 10 out)
+	runner := NewRunner(deps)
+
+	completed, stop, err := runner.RunMainTask(
+		context.Background(),
+		[]llm.Message{llm.NewTextMessage("user", "review")},
+		"group.go",
+	)
+	if err != nil {
+		t.Fatalf("RunMainTask: %v", err)
+	}
+	if completed {
+		t.Fatal("budget stop must not report completion")
+	}
+	if stop != StopTokenBudget {
+		t.Fatalf("stop = %v, want StopTokenBudget", stop)
+	}
+	if !runner.BudgetExceeded() {
+		t.Fatal("BudgetExceeded() = false, want true")
+	}
+	if client.calls != 2 {
+		t.Fatalf("LLM calls = %d, want 2 (stop at the response that crosses the cap)", client.calls)
+	}
+}
+
+func TestRunMainTask_TokenBudgetPreemptsTaskDone(t *testing.T) {
+	client := &fakeClient{responses: []*llm.ChatResponse{taskDoneResponse()}}
+	deps := newTestDeps(client)
+	deps.MaxTokensBudget = 1 // taskDoneResponse reports 15 total
+	runner := NewRunner(deps)
+
+	completed, stop, err := runner.RunMainTask(
+		context.Background(),
+		[]llm.Message{llm.NewTextMessage("user", "review")},
+		"group.go",
+	)
+	if err != nil {
+		t.Fatalf("RunMainTask: %v", err)
+	}
+	if completed {
+		t.Fatal("an over-budget response must not be accepted as task_done")
+	}
+	if stop != StopTokenBudget {
+		t.Fatalf("stop = %v, want StopTokenBudget", stop)
+	}
+}
+
 func TestRunMainTask_TaskDoneImmediately(t *testing.T) {
 	client := &fakeClient{responses: []*llm.ChatResponse{taskDoneResponse()}}
 	deps := newTestDeps(client)
@@ -825,6 +882,7 @@ func TestMainLoopStopStringAndReason(t *testing.T) {
 		{StopMaxRounds, "max_rounds"},
 		{StopEmptyRounds, "empty_rounds"},
 		{StopCompression, "compression"},
+		{StopTokenBudget, "token_budget"},
 	} {
 		t.Run(tc.wantName, func(t *testing.T) {
 			name := tc.stop.String()
@@ -853,12 +911,12 @@ func TestMainLoopStopStringAndReason(t *testing.T) {
 // stop its own String() and Reason() case instead of letting it fall through to
 // a message that says nothing.
 func TestMainLoopStopUnknownValue(t *testing.T) {
-	unknown := StopCompression + 1
+	unknown := StopTokenBudget + 1
 
-	if got, want := unknown.String(), "MainLoopStop(4)"; got != want {
+	if got, want := unknown.String(), "MainLoopStop(5)"; got != want {
 		t.Errorf("String() = %q, want %q; a new constant needs its own case in String() and Reason()", got, want)
 	}
-	if got, want := unknown.Reason(), "main task stopped for an unrecognized reason (stop=4)"; got != want {
+	if got, want := unknown.Reason(), "main task stopped for an unrecognized reason (stop=5)"; got != want {
 		t.Errorf("Reason() = %q, want %q; a new constant needs its own case in String() and Reason()", got, want)
 	}
 	if unknown.Reason() == StopNone.Reason() {
